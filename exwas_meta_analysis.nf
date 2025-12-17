@@ -280,7 +280,6 @@ workflow EXWAS_META {
 process write_dropped_file {
     publishDir "${launchDir}/ExWAS_Meta/"
 
-    machineType 'n2-standard-4'
 
     input:
         val cohort_pheno_tuples
@@ -300,7 +299,6 @@ process write_dropped_file {
 process munge_regions_sumstats_file {
     publishDir "${launchDir}/ExWAS_Meta/Input_Munged/"
 
-    machineType 'n2-standard-4'
 
     input:
         tuple val(cohort), val(pheno), path(sumstats_file)
@@ -326,7 +324,6 @@ process munge_regions_sumstats_file {
 process munge_singles_sumstats_file {
     publishDir "${launchDir}/ExWAS_Meta/Input_Munged/"
 
-    machineType 'n2-standard-4'
 
     input:
         tuple val(cohort), val(pheno), path(sumstats_file)
@@ -353,7 +350,6 @@ process munge_singles_sumstats_file {
 process do_regions_tests {
     publishDir "${launchDir}/ExWAS_Meta/Sumstats/"
 
-    machineType 'n2-standard-4'
 
     input:
         tuple val(analysis), val(pheno), val(cohort_list), path(sumstats_file_list)
@@ -386,7 +382,6 @@ process do_regions_tests {
 process do_singles_tests {
     publishDir "${launchDir}/ExWAS_Meta/Sumstats/"
 
-    machineType 'n2-standard-4'
 
     input:
         tuple val(analysis), val(pheno), val(cohort_list), path(sumstats_file_list)
@@ -418,7 +413,6 @@ process do_singles_tests {
 process plot_regions_meta {
     publishDir "${launchDir}/Regions_Plots"
 
-    machineType 'n2-standard-4'
 
     label 'safe_to_skip'
 
@@ -446,7 +440,6 @@ process plot_regions_meta {
 process plot_singles_meta {
     publishDir "${launchDir}/Singles_Plots"
 
-    machineType 'n2-standard-4'
 
     label 'safe_to_skip'
 
@@ -472,7 +465,6 @@ process plot_singles_meta {
 process make_regions_summary_table {
     publishDir "${launchDir}/Summary/"
 
-    machineType 'n2-standard-4'
 
     input:
         path all_filtered_sumstats
@@ -506,7 +498,6 @@ process make_regions_summary_table {
 process make_singles_summary_table {
     publishDir "${launchDir}/Summary/"
 
-    machineType 'n2-standard-4'
 
     input:
         path all_filtered_sumstats
@@ -541,7 +532,6 @@ process make_singles_summary_table {
 process make_analysis_size_table {
     publishDir "${launchDir}/Summary/"
 
-    machineType 'n2-standard-4'
 
     input:
         path(all_sample_sizes)
@@ -580,7 +570,6 @@ process collect_exwas_regions_plots {
     // Takes as input, list of manifest files and concatenates them
     publishDir "${launchDir}/Summary/"
 
-    machineType 'n2-standard-16'
 
     label 'safe_to_skip'
 
@@ -614,7 +603,6 @@ process collect_exwas_singles_plots {
     // Takes as input, list of manifest files and concatenates them
     publishDir "${launchDir}/Summary/"
 
-    machineType 'n2-standard-16'
 
     label 'safe_to_skip'
 
@@ -647,7 +635,6 @@ process collect_exwas_singles_plots {
 import groovy.json.JsonBuilder
 process dump_params_to_json {
     publishDir "${launchDir}/Summary", mode: 'copy'
-    machineType 'n2-standard-2'
 
     input:
         val params_dict
