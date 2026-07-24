@@ -51,7 +51,9 @@ df = pd.read_table(ss_file)
 df = df.rename(columns=col_map)
 df = df.rename(columns={'p_value': 'p_single' if is_singles else 'p_burden',
                         'beta': 'beta_single' if is_singles else 'beta_burden',
-                        'se': 'se_single' if is_singles else 'se_burden'})
+                        'se': 'se_single' if is_singles else 'se_burden'
+                        },
+                        errors='ignore')
 print(df)
 print(df.columns)
 
@@ -64,6 +66,9 @@ if 'null' in df.columns:
 info_cols = ['chr', 'pos', 'effect_allele', 'other_allele'] if is_singles else ['region', 'annot_group', 'max_maf']
 if not np.all([c in df.columns for c in info_cols]):
     sys.exit(f'Cannot properly munge: missing info columns {[c for c in info_cols if c not in df.columns]}')
+
+if is_singles:
+    df = df[(df['chr'] != 'UR') & (df['pos'] != 'UR')]
 
 # Check effect columns (if provided)
 check_effects = [f'{c}_{"single" if is_singles else "burden"}' for c in ['p', 'beta', 'se']]

@@ -2,6 +2,8 @@ nextflow.enable.dsl = 2
 
 // set a few defaults
 params.region_plot_pcol = 'p_skato'
+params.min_mac = 0
+params.min_cc_mac = 0
 
 // log info
 log.info """\
@@ -31,11 +33,17 @@ Inverse-Variance Weighted Effect Size Estimates
 Post-Processing Parameters
 ============================================
 p thresh          :  ${params.p_cutoff_summarize}
+min mac           :  ${params.min_mac}
+min cc mac        :  ${params.min_cc_mac}
 pval col for plots:  ${params.region_plot_pcol}
 
 Meta-Analysis Cohort Scheme
 ============================================
 ${params.analyses.collect().join('\n').replace('=', '\t:\t')}
+
+Group File Merging
+============================================
+Merge Group Files: ${params.group_file_prefixes && params.group_file_chromosomes ? 'Yes' : 'No'}
 
 """
 .stripIndent()
@@ -43,8 +51,39 @@ ${params.analyses.collect().join('\n').replace('=', '\t:\t')}
 // This is the main workflow block which will be executed
 // by default with nextflow run exwas_meta_analysis.nf
 workflow {
-    cohort_pheno_sumstats = EXWAS_META_SETUP()
-    exwas_meta_sumstats = EXWAS_META(cohort_pheno_sumstats)
+    (regions_ch, singles_ch, joint_groups_ch) = EXWAS_META_SETUP()
+    exwas_meta_sumstats = EXWAS_META(regions_ch, singles_ch, joint_groups_ch)
+}
+
+// New process for merging group files
+process MERGE_GROUP_FILES {
+    publishDir "${launchDir}/ExWAS_Meta/Joint_Group_Files/", mode: 'copy'
+
+    memory {
+        def fileSizeGb = input_group_files.sum { it.size() } / (1024.0**3)
+        // Merge scripts need significant headroom for dictionary operations
+        def requiredMemGb = Math.max(16, (Math.ceil(fileSizeGb * 25) + 8).toLong())
+        def attempt_mem = Math.min(requiredMemGb, 128)
+        return attempt_mem.GB
+    }
+
+    input:
+    tuple val(chr), path(input_group_files, stageAs: "?/*")
+    path merge_script
+
+    output:
+    path("joint_group_files.chr${chr}.txt"), emit: joint_group_file
+
+    script:
+    """
+    ${params.my_python} ${merge_script} \\
+        --input_group_files ${input_group_files} \\
+        --output_file joint_group_files.chr${chr}.txt
+    """
+    stub:
+    """
+    touch ${output_file_name}
+    """
 }
 
 // biofilter_wrapper.nf should be linked into the same directory
@@ -91,15 +130,35 @@ workflow EXWAS_META_SETUP {
         cohort_pheno_singles_sumstats = cohort_pheno.map { c, p ->
             new Tuple(c, p, "${launchDir}/${c}/Sumstats/${c}.${p}${params.singles_sumstats_suffix}")
         }
+
+        // Conditionally run MERGE_GROUP_FILES
+        joint_group_file_ch = Channel.empty()
+        if (params.group_file_prefixes && params.group_file_chromosomes) {
+            // Create a channel of individual group file paths
+
+            individual_group_files = Channel.fromList(params.group_file_prefixes)
+                .combine(Channel.fromList(params.group_file_chromosomes))
+                .map { prefix, chr -> new Tuple(
+                    chr, "${prefix}${chr}.txt"
+                    )}
+                .filter { chr, f -> file(f).exists() }
+                .groupTuple()
+
+            MERGE_GROUP_FILES(individual_group_files, "${moduleDir}/scripts/merge_group_files.py")
+            joint_group_file_ch = MERGE_GROUP_FILES.out.joint_group_file
+        }
+
     emit:
         cohort_pheno_regions_sumstats // channel of tuples with 3 items: cohort, pheno, file
         cohort_pheno_singles_sumstats // channel of tuples with 3 items: cohort, pheno, file
+        joint_group_file_ch.collect()
 }
 
 workflow EXWAS_META {
     take:
         cohort_pheno_regions_sumstats // channel of tuples with 3 items: cohort, pheno, file
         cohort_pheno_singles_sumstats // channel of tuples with 3 items: cohort, pheno, file
+        joint_group_files
     main:
 
         // This first section does a lot of Channel Logic to organize
@@ -183,28 +242,30 @@ workflow EXWAS_META {
             analysis_regions_inputs = analysis_cohort_regions_files.groupTuple(by: [1, 2]).map { cl, p, a, fl -> new Tuple(a, p, cl, fl) }
 
             gene_location_file = params['gene_location_file']
-
+ 
             // Call the meta-analysis tests for regions
-            (meta_regions_sumstats, meta_regions_filtered, meta_regions_Ns, meta_regions_effects) = do_regions_tests(
+            (meta_regions_sumstats, meta_regions_filtered, meta_regions_Ns, meta_regions_effects, regions_test_counts) = do_regions_tests(
                 analysis_regions_inputs,
                 meta_analysis_script,
                 params['p_cutoff_summarize'],
-                gene_location_file
+                gene_location_file,
+                params.min_mac,
+                params.min_cc_mac
             )
-
+ 
             regions_filtered_sumstats_list = meta_regions_filtered.map { analysis, pheno, sumstats -> sumstats }.collect()
 
             // Grab filtered summary stats for top hits table
             make_regions_summary_table(regions_filtered_sumstats_list)
 
             // Make the region-based Manhattan plots
-            regions_plots = plot_regions_meta(meta_regions_sumstats, meta_regions_plot_script, params.region_plot_pcol)
+            // regions_plots = plot_regions_meta(meta_regions_sumstats, meta_regions_plot_script, params.region_plot_pcol)
 
             // Here we collect all the individual manifest files and concatenate them
             // take the 4 input tuples of cohort, pheno, pngs and csvs, extract csvs, filter on manifest
-            regions_csvs = regions_plots.map { cohort, pheno, pngs, csvs -> new Tuple(csvs) }.transpose().filter { it.name =~ /.*manifest.csv/ }.collect()
-            exwas_regions = 'exwas_regions'
-            regions_manifest = collect_exwas_regions_plots(exwas_regions, regions_csvs)
+            // regions_csvs = regions_plots.map { cohort, pheno, pngs, csvs -> new Tuple(csvs) }.transpose().filter { it.name =~ /.*manifest.csv/ }.collect()
+            // exwas_regions = 'exwas_regions'
+            // regions_manifest = collect_exwas_regions_plots(exwas_regions, regions_csvs)
         }
 
         // Make sure we have singles info to do the meta-analyses
@@ -237,10 +298,13 @@ workflow EXWAS_META {
             analysis_singles_inputs = analysis_cohort_singles_files.groupTuple(by: [1, 2]).map { cl, p, a, fl -> new Tuple(a, p, cl, fl) }
 
             // Call the meta-analysis tests for singles
-            (meta_singles_sumstats, meta_singles_filtered, meta_singles_Ns, meta_singles_effects) = do_singles_tests(
+            (meta_singles_sumstats, meta_singles_filtered, meta_singles_Ns, meta_singles_effects, singles_test_counts) = do_singles_tests(
                 analysis_singles_inputs,
                 meta_analysis_script,
-                params['p_cutoff_summarize']
+                params['p_cutoff_summarize'],
+                params.min_mac,
+                params.min_cc_mac,
+                joint_group_files
             )
 
             singles_filtered_sumstats_list = meta_singles_filtered.map { analysis, pheno, sumstats -> sumstats }.collect()
@@ -249,13 +313,13 @@ workflow EXWAS_META {
             make_singles_summary_table(singles_filtered_sumstats_list)
 
             // Generate Manhattan plots for the rare single-variant tests
-            singles_plots = plot_singles_meta(meta_singles_sumstats, meta_singles_plot_script)
+            // singles_plots = plot_singles_meta(meta_singles_sumstats, meta_singles_plot_script)
 
             // Here we collect all the individual manifest files and concatenate them
             // take the 4 input tuples of cohort, pheno, pngs and csvs, filter on manifest
-            singles_csvs = singles_plots.map { cohort, pheno, pngs, csvs -> new Tuple(csvs) }.transpose().filter { it.name =~ /.*manifest.csv/ }.collect()
-            exwas_singles = 'exwas_singles'
-            singles_manifest = collect_exwas_singles_plots(exwas_singles, singles_csvs)
+            // singles_csvs = singles_plots.map { cohort, pheno, pngs, csvs -> new Tuple(csvs) }.transpose().filter { it.name =~ /.*manifest.csv/ }.collect()
+            // exwas_singles = 'exwas_singles'
+            // singles_manifest = collect_exwas_singles_plots(exwas_singles, singles_csvs)
         }
 
         // If any files did not exist or were too small, they were dropped and will be logged here.
@@ -272,6 +336,16 @@ workflow EXWAS_META {
 
         // Here we can collect all the final meta-analysis sizes (helpful later)
         sample_size_table = make_analysis_size_table(sample_sizes_list)
+
+        // Collect all test counts
+        all_test_counts = Channel.empty()
+        if (regions_test_counts) {
+            all_test_counts = all_test_counts.mix(regions_test_counts)
+        }
+        if (singles_test_counts) {
+            all_test_counts = all_test_counts.mix(singles_test_counts)
+        }
+        make_test_counts_table(all_test_counts.collect())
 
         json_params = dump_params_to_json(params)
 }
@@ -356,11 +430,14 @@ process do_regions_tests {
         path meta_test_python_script
         val params_p_thresh
         path regions_info_table
+        val min_mac
+        val min_cc_mac
     output:
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_regions.txt.gz")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_regions.filtered.txt")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_regions.Ns.txt")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_regions.effects.txt.gz")
+        path("${analysis}.${pheno}.meta_regions.test_counts.txt"), emit: test_counts
     shell:
         """
         ${params.my_python} ${meta_test_python_script} \
@@ -368,7 +445,10 @@ process do_regions_tests {
           --pheno ${pheno} \
           --sumstats ${sumstats_file_list.join(' ')} \
           --pthresh ${params_p_thresh} \
-          --geneFile ${regions_info_table}
+          --geneFile ${regions_info_table} \
+          --output_test_counts ${analysis}.${pheno}.meta_regions.test_counts.txt \
+          --min_mac ${min_mac} \
+          --min_cc_mac ${min_cc_mac}
         """
     stub:
         """
@@ -376,30 +456,63 @@ process do_regions_tests {
         touch ${analysis}.${pheno}.meta_regions.filtered.txt
         touch ${analysis}.${pheno}.meta_regions.Ns.txt
         touch ${analysis}.${pheno}.meta_regions.effects.txt.gz
+        touch ${analysis}.${pheno}.meta_regions.test_counts.txt
         """
 }
 
 process do_singles_tests {
     publishDir "${launchDir}/ExWAS_Meta/Sumstats/"
 
+    memory {
+        def sumstatsList = sumstats_file_list instanceof List ? sumstats_file_list : [sumstats_file_list]
+        def sumstatsBytes = 0L
+        for (f in sumstatsList) {
+            sumstatsBytes += f.size()
+        }
+        def sumstatsSizeGb = sumstatsBytes / (1024.0 ** 3) * 10 // give 10 GB per 1 GB of input sumstats, since input files are gzipped
+        
+        def groupList = group_files instanceof List ? group_files : [group_files]
+        def groupBytes = 0L
+        for (f in groupList) {
+            groupBytes += f.size()
+        }
+        def groupSizeGb = groupBytes / (1024.0 ** 3)
+
+        // Calculate based on total input volume
+        def totalSizeGb = sumstatsSizeGb + groupSizeGb
+        def max_mem_gb = 128
+        def requiredMemGb = Math.max(16, (Math.ceil(totalSizeGb * 40) + 8).toLong())
+        def attempt_mem = Math.min(requiredMemGb, max_mem_gb)
+        return attempt_mem.GB
+    }
+
 
     input:
         tuple val(analysis), val(pheno), val(cohort_list), path(sumstats_file_list)
         path meta_test_python_script
         val params_p_thresh
+        val min_mac
+        val min_cc_mac
+        path group_files
     output:
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_singles.txt.gz")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_singles.filtered.txt")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_singles.Ns.txt")
         tuple val(analysis), val(pheno), path("${analysis}.${pheno}.meta_singles.effects.txt.gz")
+        path("${analysis}.${pheno}.meta_singles.test_counts.txt"), emit: test_counts
     shell:
+        def group_args = group_files ? "--group_files ${group_files.join(' ')}" : ""
         """
         ${params.my_python} ${meta_test_python_script} \
           --analysis ${analysis} \
           --pheno ${pheno} \
           --sumstats ${sumstats_file_list.join(' ')} \
           --pthresh ${params_p_thresh} \
-          --singles
+          --singles \
+          --output_test_counts ${analysis}.${pheno}.meta_singles.test_counts.txt \
+          --min_mac ${min_mac} \
+          --min_cc_mac ${min_cc_mac} \
+          ${group_args}
         """
     stub:
         """
@@ -407,6 +520,7 @@ process do_singles_tests {
         touch ${analysis}.${pheno}.meta_singles.filtered.txt
         touch ${analysis}.${pheno}.meta_singles.Ns.txt
         touch ${analysis}.${pheno}.meta_singles.effects.txt.gz
+        touch ${analysis}.${pheno}.meta_singles.test_counts.txt
         """
 }
 
@@ -485,8 +599,9 @@ process make_regions_summary_table {
         df = pd.concat(dfs).sort_values(by=['region', 'annot_group', 'max_maf'])
 
         # only present results in the top hits table with at least two studies
-        n_study_cols = [c for c in df if 'N_studies' in c]
-        df = df[df[n_study_cols].max(axis=1) > 1]
+        # n_study_cols = [c for c in df if 'N_studies' in c]
+        # df = df[df[n_study_cols].max(axis=1) > 1]
+        
         df.to_csv(output, index=False)
         """
     stub:
@@ -518,8 +633,9 @@ process make_singles_summary_table {
         df = pd.concat(dfs).sort_values(by=['chr', 'pos'])
 
         # only present results in the top hits table with at least two studies
-        n_study_cols = [c for c in df if 'N_studies' in c]
-        df = df[df[n_study_cols].max(axis=1) > 1]
+        # n_study_cols = [c for c in df if 'N_studies' in c]
+        # df = df[df[n_study_cols].max(axis=1) > 1]
+
         df.to_csv(output, index=False)
         """
     stub:
@@ -550,12 +666,16 @@ process make_analysis_size_table {
         for f in input_list:
             dfs.append(pd.read_table(f, index_col='col_name', dtype=str))
         df = pd.concat(dfs, axis=1).transpose()
-        df.columns = ['PHENO', 'ANALYSIS', 'N_Samples']
-        df = df[['ANALYSIS', 'PHENO', 'N_Samples']]
 
-        # make sure sample sizes are integers
-        df['N_Samples'] = df['N_Samples'].str.replace('.0', '')
-        df['N_Samples'] = df['N_Samples'].mask(df['N_Samples'].isin(['0', '-9']))
+        # Define preferred output column order and filter for existing ones
+        cols_to_keep = ['ANALYSIS', 'PHENO', 'N_Samples', 'N_Cases', 'N_Controls']
+        df = df[[c for c in cols_to_keep if c in df.columns]]
+
+        # ensure numeric columns are integers and clean up common null indicators
+        num_cols = ['N_Samples', 'N_Cases', 'N_Controls']
+        for col in num_cols:
+            if col in df.columns:
+                df[col] = df[col].str.replace('.0', '', regex=False).mask(df[col].isin(['0', '-9', 'nan', 'NA', 'None']))
         print(df)
 
         df.sort_values(by=['ANALYSIS', 'PHENO']).to_csv(output, index=False, na_rep='NA')
@@ -563,6 +683,35 @@ process make_analysis_size_table {
     stub:
         '''
         touch exwas_meta_analysis_sizes.csv
+        '''
+}
+
+// New process for aggregating test counts
+process make_test_counts_table {
+    publishDir "${launchDir}/Summary/"
+
+    input:
+        path(all_test_counts)
+    output:
+        path('exwas_meta_test_counts.csv')
+    script:
+        """
+        #! ${params.my_python}
+
+        import pandas as pd
+        dfs = []
+        input_list = '${all_test_counts.join(' ')}'.split()
+        output = "exwas_meta_test_counts.csv"
+
+        for f in input_list:
+            dfs.append(pd.read_table(f))
+        
+        df = pd.concat(dfs, ignore_index=True)
+        df.to_csv(output, index=False)
+        """
+    stub:
+        '''
+        touch exwas_meta_test_counts.csv
         '''
 }
 
@@ -645,4 +794,3 @@ process dump_params_to_json {
         echo '${new JsonBuilder(params_dict).toPrettyString().replace(';', '|')}' > exwas_meta_params.json
         """
 }
-
